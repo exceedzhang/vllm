@@ -20,7 +20,7 @@ from vllm.triton_utils import gl, gluon, tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-from . import use_sm100_kernels
+from . import gdc_wait, use_pdl, use_sm100_kernels
 from .attention_sm90 import MODE_GATED, MODE_PARTIAL, rel_attention
 
 # Full-layer FA4 split estimate, fitted on GB200 over uniform and mixed
@@ -285,7 +285,7 @@ def _gate_sink_kernel(
     D: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < H * D
@@ -333,7 +333,7 @@ def gate_sink(
         width // num_heads,
         512,
         enable_fp_fusion=False,
-        launch_pdl=True,
+        launch_pdl=use_pdl(),
     )
 
 
@@ -466,7 +466,7 @@ def _rel_decode_combine_kernel(
         # gate and sink are ready.
         gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
         sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
-    tl.extra.cuda.gdc_wait()
+    gdc_wait()
     y_ptrs = Y + row * H * D + head * D + offs_d
     if row >= num_actual_tokens:
         tl.store(y_ptrs, tl.zeros([BLOCK_D], tl.float32))
@@ -492,24 +492,29 @@ def _rel_decode_combine_kernel(
     tl.store(y_ptrs, o)
 
 
-_bw = gl.nvidia.blackwell
+# The gluon dialect these kernels are written in ships with Triton 3.9 and is
+# Blackwell-only; older builds expose a `jit` that raises, so the decorator
+# degrades to the identity. Nothing below is traced unless SM100 selects it.
+_HAS_GLUON = use_sm100_kernels() and hasattr(gl, "nvidia")
+_gluon_jit = gluon.jit if _HAS_GLUON else (lambda fn: fn)
+_bw = gl.nvidia.blackwell if _HAS_GLUON else None
 
 
-@gluon.jit
+@_gluon_jit
 def _gl_ex2(x):
     return gl.inline_asm_elementwise(
         _EX2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
     )
 
 
-@gluon.jit
+@_gluon_jit
 def _gl_ex2_emu(x):
     return gl.inline_asm_elementwise(
         _EX2_EMU_ASM, "=r,f", [x], dtype=gl.float32, is_pure=True, pack=1
     )
 
 
-@gluon.jit
+@_gluon_jit
 def _gl_sigmoid(x):
     """`_sigmoid` (non-ftz ex2/rcp approximations)."""
     e = gl.inline_asm_elementwise(
@@ -530,21 +535,21 @@ def _gl_sigmoid(x):
     )
 
 
-@gluon.jit
+@_gluon_jit
 def _gl_rcp(x):
     return gl.inline_asm_elementwise(
         _RCP_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
     )
 
 
-@gluon.jit
+@_gluon_jit
 def _gl_lg2(x):
     return gl.inline_asm_elementwise(
         _LG2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
     )
 
 
-@gluon.jit
+@_gluon_jit
 def _verify_load_block(
     kv_desc,
     k_smem,
@@ -581,7 +586,7 @@ def _verify_load_block(
         _bw.tma.async_load(kv_desc, [row, col + D], kv_ready.index(stage), v_dst)
 
 
-@gluon.jit
+@_gluon_jit
 def _verify_load(
     kv_desc,
     k_smem,
@@ -629,7 +634,7 @@ def _verify_load(
         )
 
 
-@gluon.jit
+@_gluon_jit
 def _verify_p(s_tmem, b, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
     """Alias bf16 P over the first half of S buffer `b`."""
     layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, 2 * BLOCK_N), col_stride=1)
@@ -637,7 +642,7 @@ def _verify_p(s_tmem, b, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
     return p.index(b).slice(0, BLOCK_N)
 
 
-@gluon.jit
+@_gluon_jit
 def _verify_mma(
     q_smem,
     k_smem,
@@ -680,7 +685,7 @@ def _verify_mma(
     _bw.tcgen05_commit(o_final)
 
 
-@gluon.jit
+@_gluon_jit
 def _verify_softmax(
     s_tmem,
     o_tmem,
@@ -852,7 +857,7 @@ def _verify_softmax(
         )
 
 
-@gluon.jit
+@_gluon_jit
 def _rel_verify_kernel(
     Q,
     kv_desc,
@@ -1295,7 +1300,7 @@ def _decode_attention(
         BLOCK_D=block_d,
         GATED=not draft,
         num_warps=num_warps,
-        launch_pdl=True,
+        launch_pdl=use_pdl(),
     )
 
 
@@ -1377,5 +1382,5 @@ def _launch_rel_verify(
         DRAFT=draft,
         WINDOW=window,
         num_warps=4,
-        launch_pdl=True,
+        launch_pdl=use_pdl(),
     )

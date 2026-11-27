@@ -16,8 +16,8 @@ from vllm.platforms import current_platform
 
 _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
 requires_sm90 = pytest.mark.skipif(
-    _cap is None or _cap.major not in (9, 10, 11, 12),
-    reason="Inkling2 attention requires Hopper or Blackwell",
+    _cap is None or (_cap.major, _cap.minor) < (8, 9),
+    reason="Inkling2 attention requires Ada, Hopper or Blackwell",
 )
 
 HEAD_DIM = 128

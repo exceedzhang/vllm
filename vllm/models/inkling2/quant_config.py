@@ -43,7 +43,9 @@ class Inkling2QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        # SM89 is supported by the Triton Humming expert path; Blackwell-only
+        # kernels are selected by capability inside the ops package.
+        return 89
 
     @staticmethod
     def get_config_filenames() -> list[str]:
